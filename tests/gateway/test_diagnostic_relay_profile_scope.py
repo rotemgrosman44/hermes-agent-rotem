@@ -18,7 +18,7 @@ def connection(tmp_path, monkeypatch):
     import gateway.session_authorities as authorities
     import gateway.session_bot as relay
     from hermes_cli import profiles
-    import tools.bot_relay as tools
+    import bots.relay as tools
 
     monkeypatch.setattr(authorities, 'async_owner_scope', scope)
     monkeypatch.setattr(authorities, 'require_serving', lambda _: None)
