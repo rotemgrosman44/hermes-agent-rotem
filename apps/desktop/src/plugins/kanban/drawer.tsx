@@ -26,6 +26,7 @@ import {
   Loader,
   LogView,
   MessageTextContent,
+  randomUuid,
   SegmentedControl,
   Textarea,
   Tip,
@@ -33,21 +34,26 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
-  useValue
+  useValue,
+  writeClipboardText
 } from '@hermes/plugin-sdk'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import {
   $boardSlug,
-  addComment,
   boardKeyPrefix,
   deleteTask,
   estimateTask,
+  type FeedbackTaskDetail,
   fetchLog,
   fetchProfiles,
   fetchTask,
+  isManagedFeedbackTask,
+  kanbanConnectionScope,
   logKey,
   patchTask,
+  persistComment,
+  persistManagedFeedback,
   profilesKey,
   reassignTask,
   reclaimTask,
@@ -62,6 +68,7 @@ import {
   type DiagnosticAction,
   type KanbanAttachment,
   type KanbanEvent,
+  type KanbanRun,
   type KanbanTaskDetail,
   SEVERITY_TONE,
   type TaskEstimate,
@@ -249,7 +256,7 @@ function Diagnostics({
     } else if (action.kind === 'unblock') {
       onUnblock()
     } else if (action.kind === 'cli_hint') {
-      void navigator.clipboard.writeText(String(action.payload?.command ?? action.label))
+      void writeClipboardText(String(action.payload?.command ?? action.label))
       host.notify({ kind: 'info', message: k.commandCopied })
     }
   }
@@ -348,40 +355,52 @@ function AssigneeMenu({
 // mid-run within a few seconds — no block/unblock dance. `onRequeue` is the
 // heavier option: post the note AND reclaim so the task restarts from scratch
 // with the note in context (use when the current run has gone off the rails).
-function CommentComposer({
+export function CommentComposer({
+  managed = false,
   onRequeue,
   onSubmit,
   pending,
   running
 }: {
-  onRequeue?: (body: string) => void
-  onSubmit: (body: string) => void
+  managed?: boolean
+  onRequeue?: (body: string) => Promise<unknown>
+  onSubmit: (body: string) => Promise<unknown>
   pending: boolean
   running?: boolean
 }) {
   const k = useKanban()
   const [body, setBody] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
 
-  const submit = () => {
+  const send = async (action: (body: string) => Promise<unknown>) => {
     const trimmed = body.trim()
 
-    if (trimmed && !pending) {
-      onSubmit(trimmed)
-      setBody('')
+    if (!trimmed || pending || inFlight.current) {
+      return
+    }
+
+    inFlight.current = true
+    setSaving(true)
+    setError(null)
+
+    try {
+      await action(trimmed)
+      setBody(current => (current === body ? '' : current))
+    } catch (err) {
+      setError(errText(err))
+    } finally {
+      inFlight.current = false
+      setSaving(false)
     }
   }
 
-  const requeue = () => {
-    const trimmed = body.trim()
+  const submit = () => void send(onSubmit)
+  const requeue = () => onRequeue && void send(onRequeue)
 
-    if (trimmed && !pending && onRequeue) {
-      onRequeue(trimmed)
-      setBody('')
-    }
-  }
-
-  const empty = !body.trim() || pending
-  const sendLabel = running ? k.send : k.comment
+  const empty = !body.trim() || pending || saving
+  const sendLabel = !managed && running ? k.send : k.comment
 
   // Sized like the new-project idea field (default control padding, inset icon
   // action); a labelled text button floating inside the textarea read as part
@@ -398,7 +417,7 @@ function CommentComposer({
               submit()
             }
           }}
-          placeholder={running ? k.messageWorker : k.addComment}
+          placeholder={!managed && running ? k.messageWorker : k.addComment}
           value={body}
         />
         <Tip label={sendLabel}>
@@ -415,12 +434,19 @@ function CommentComposer({
           </Button>
         </Tip>
       </div>
-      {running && onRequeue && (
+      {error && (
+        <p className="text-xs text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+      {(running || managed) && onRequeue && (
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[0.625rem] leading-tight text-(--ui-text-quaternary)">{k.deliveredLive}</span>
+          <span className="text-[0.625rem] leading-tight text-(--ui-text-quaternary)">
+            {managed ? k.managedFeedbackHelp : k.deliveredLive}
+          </span>
           <Button className="shrink-0" disabled={empty} onClick={requeue} size="xs" variant="outline">
             <Codicon name="debug-restart" size="0.7rem" />
-            {k.requeueWithNote}
+            {managed ? k.sendManagerFeedback : k.requeueWithNote}
           </Button>
         </div>
       )}
@@ -684,6 +710,47 @@ function LinkChips({
 /** The main column's feed: Comments (default) / Activity / Runs / Worker log,
  *  selected Jira-style with a segmented control ("Activity ▸ Show: …"). The
  *  control hides itself when only comments exist — nothing to switch to. */
+export function RunInputReferences({ metadata }: { metadata: KanbanRun['metadata'] }) {
+  const k = useKanban()
+  let record: Record<string, unknown>
+
+  try {
+    const parsed: unknown = typeof metadata === 'string' ? JSON.parse(metadata) : metadata
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+
+    record = parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+
+  const inputs = Object.fromEntries(
+    [
+      'packet_ref',
+      'context_packet',
+      'input_packet',
+      'packet_revision',
+      'feedback_comment_id',
+      'feedback_comment_ids',
+      'input_comment_ids'
+    ]
+      .filter(key => record[key] != null)
+      .map(key => [key, record[key]])
+  )
+
+  if (!Object.keys(inputs).length) {
+    return null
+  }
+
+  return (
+    <p className="break-all text-(--ui-text-tertiary)">
+      {k.runInputs}: {JSON.stringify(inputs)}
+    </p>
+  )
+}
+
 function FeedTabs({
   commentPending,
   detail,
@@ -695,12 +762,13 @@ function FeedTabs({
   commentPending: boolean
   detail: KanbanTaskDetail
   log: null | WorkerLog
-  onComment: (body: string) => void
-  onRequeue: (body: string) => void
+  onComment: (body: string) => Promise<unknown>
+  onRequeue: (body: string) => Promise<unknown>
   running: boolean
 }) {
   const k = useKanban()
   const [tab, setTab] = useState<'activity' | 'comments' | 'log' | 'runs'>('comments')
+  const managed = isManagedFeedbackTask(detail.task)
 
   const hasLog = !!log?.exists && !!log.content
   const switchable = detail.events.length > 0 || detail.runs.length > 0 || hasLog
@@ -717,7 +785,7 @@ function FeedTabs({
   )
 
   const help = (
-    <Tip label={running ? k.commentsHelpRunning : k.commentsHelp}>
+    <Tip label={managed ? k.managedFeedbackHelp : running ? k.commentsHelpRunning : k.commentsHelp}>
       <span className="grid size-5 place-items-center rounded text-(--ui-text-quaternary) hover:text-(--ui-text-secondary)">
         <Codicon name="question" size="0.8rem" />
       </span>
@@ -741,7 +809,14 @@ function FeedTabs({
               ))}
             </ul>
           )}
-          <CommentComposer onRequeue={onRequeue} onSubmit={onComment} pending={commentPending} running={running} />
+          <CommentComposer
+            key={detail.task.id}
+            managed={managed}
+            onRequeue={onRequeue}
+            onSubmit={onComment}
+            pending={commentPending}
+            running={running}
+          />
         </>
       )}
       {tab === 'activity' && (
@@ -785,6 +860,7 @@ function FeedTabs({
                       {ago(run.ended_at ?? run.started_at)}
                     </span>
                   </div>
+                  <RunInputReferences metadata={run.metadata} />
                   {(run.error || run.summary) && (
                     <p
                       className={cn(
@@ -855,6 +931,9 @@ export function TaskDrawer({
   })
 
   const task = detail?.task
+  const feedbackRetry = useRef<{ target: string; body: string; key: string } | null>(null)
+  const [feedbackStatus, setFeedbackStatus] = useState<{ target: string; text: string } | null>(null)
+  const feedbackTarget = `${scope}:${slug}:${id}`
   const running = task?.status === 'running'
   const defaultAssignee = useDefaultAssignee()
 
@@ -903,8 +982,47 @@ export function TaskDrawer({
       (err: unknown) => host.notify({ kind: 'error', message: errText(err) })
     )
 
+  const saveFeedback = async (body: string) => {
+    if (!task || !isManagedFeedbackTask(task)) {
+      await persistComment(id!, body)
+      setFeedbackStatus({ target: feedbackTarget, text: k.commentSaved })
+
+      return
+    }
+
+    if (feedbackRetry.current?.target !== feedbackTarget || feedbackRetry.current.body !== body) {
+      feedbackRetry.current = { target: feedbackTarget, body, key: randomUuid() }
+    }
+
+    const result = await persistManagedFeedback(id!, {
+      body,
+      expected_revision: (detail as FeedbackTaskDetail).manager_feedback?.revision,
+      idempotency_key: feedbackRetry.current.key
+    })
+
+    const status = result.manager_feedback
+
+    const label =
+      status.status === 'manager_notified'
+        ? k.managerNotified
+        : status.status === 'revision_queued'
+          ? k.revisionQueued
+          : status.status === 'running'
+            ? k.feedbackRunStarted
+            : status.status
+
+    setFeedbackStatus({
+      target: feedbackTarget,
+      text: `${k.commentSaved} · ${label}${status.reason_code ? ` (${status.reason_code})` : ''}`
+    })
+    feedbackRetry.current = null
+  }
+
   const commentMut = useMutation({
-    mutationFn: (body: string) => addComment(id!, body),
+    mutationFn: async (body: string) => {
+      await persistComment(id!, body)
+      setFeedbackStatus({ target: feedbackTarget, text: k.commentSaved })
+    },
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
     onSuccess: invalidate
   })
@@ -914,12 +1032,25 @@ export function TaskDrawer({
   // replacement for the block → comment → unblock dance.
   const requeueMut = useMutation({
     mutationFn: async (body: string) => {
-      await addComment(id!, body)
+      await saveFeedback(body)
+
+      if (task && isManagedFeedbackTask(task)) {
+        return
+      }
+
+      if (scope !== kanbanConnectionScope() || slug !== $boardSlug.get()) {
+        throw new Error('feedback_target_changed')
+      }
+
       await reclaimTask(id!)
+      setFeedbackStatus({ target: feedbackTarget, text: k.notePosted })
     },
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
     onSuccess: () => {
-      host.notify({ kind: 'info', message: k.notePosted })
+      if (!task || !isManagedFeedbackTask(task)) {
+        host.notify({ kind: 'info', message: k.notePosted })
+      }
+
       invalidate()
     }
   })
@@ -996,7 +1127,7 @@ export function TaskDrawer({
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem
                       onSelect={() => {
-                        void navigator.clipboard.writeText(task.id)
+                        void writeClipboardText(task.id)
                         host.notify({ kind: 'info', message: k.copiedId(task.id) })
                       }}
                     >
@@ -1005,7 +1136,7 @@ export function TaskDrawer({
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() => {
-                        void navigator.clipboard.writeText(task.title || task.id)
+                        void writeClipboardText(task.title || task.id)
                         host.notify({ kind: 'info', message: k.copiedTitle })
                       }}
                     >
@@ -1091,11 +1222,17 @@ export function TaskDrawer({
                   <FeedTabs
                     commentPending={commentMut.isPending || requeueMut.isPending}
                     detail={detail}
+                    key={feedbackTarget}
                     log={log ?? null}
-                    onComment={body => commentMut.mutate(body)}
-                    onRequeue={body => requeueMut.mutate(body)}
+                    onComment={body => commentMut.mutateAsync(body)}
+                    onRequeue={body => requeueMut.mutateAsync(body)}
                     running={running}
                   />
+                  {feedbackStatus?.target === feedbackTarget && (
+                    <p className="text-xs" role="status">
+                      {feedbackStatus.text}
+                    </p>
+                  )}
                 </div>
               </div>
               <aside className="flex w-64 shrink-0 flex-col gap-4 overflow-y-auto border-l border-(--ui-stroke-tertiary) px-4 pb-5">

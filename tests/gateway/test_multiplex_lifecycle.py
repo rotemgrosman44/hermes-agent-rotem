@@ -72,7 +72,7 @@ def test_cron_tick_homes_include_external_active_home(tmp_path, monkeypatch):
     """A named-profile symlink may resolve outside ``profiles/`` and therefore identify as
     ``custom``.  Cron must tick that real launch home, not a fabricated profiles/custom path."""
     default_home = tmp_path / ".hermes"
-    external_home = tmp_path / "external-ilindex"
+    external_home = tmp_path / "external-example"
     external_home.mkdir(parents=True)
     (external_home / "config.yaml").write_text("{}\n")
     monkeypatch.setattr("pm.environments._payload_manifest", lambda _root: None)

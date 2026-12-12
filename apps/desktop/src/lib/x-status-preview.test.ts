@@ -4,11 +4,11 @@ import { previewGuestUrl, visiblePreviewUrl } from './x-status-preview'
 
 describe('X status preview routing', () => {
   it('uses the official cookie-free embed for an X status URL', () => {
-    const source = 'https://x.com/Taltalit/status/2097947431107285200'
+    const source = 'https://x.com/example/status/1234567890123456789'
     const guest = previewGuestUrl(source)
 
     expect(guest).toBe(
-      'https://platform.twitter.com/embed/Tweet.html?dnt=true&id=2097947431107285200&hermes_source=https%3A%2F%2Fx.com%2FTaltalit%2Fstatus%2F2097947431107285200'
+      'https://platform.twitter.com/embed/Tweet.html?dnt=true&id=1234567890123456789&hermes_source=https%3A%2F%2Fx.com%2Fexample%2Fstatus%2F1234567890123456789'
     )
     expect(visiblePreviewUrl(guest)).toBe(source)
   })

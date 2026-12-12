@@ -48,14 +48,12 @@ _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 # --- Connection / board helpers ---------------------------------------------
 
 def _ws_upgrade_authorized(ws: WebSocket) -> bool:
-    """Authorize a WS upgrade via the dashboard's canonical gate (``web_server_chat._ws_auth_ok``:
-    ``?token=`` / ``?ticket=`` / ``?internal=``) so this endpoint can never drift from core
-    auth; accepts when the dashboard isn't importable (bare-FastAPI test harness)."""
-    try:
-        from hermes_cli import web_server_chat as _ws
-    except Exception:
-        return True
-    return bool(_ws._ws_auth_ok(ws))
+    """Authorize a WS upgrade via the dashboard's canonical gates, the same pair every core WS
+    route runs: ``_ws_auth_ok`` (``?token=`` / ``?ticket=`` / ``?internal=``) and
+    ``_ws_request_is_allowed`` (Host/Origin + loopback-peer guard)."""
+    from hermes_cli import web_server_chat as _ws
+
+    return bool(_ws._ws_auth_ok(ws)) and bool(_ws._ws_request_is_allowed(ws))
 
 
 def _normalize_slug_or_400(slug: str) -> Optional[str]:
@@ -89,12 +87,12 @@ def _existing_board_slug(slug: str) -> str:
 
 
 def _conn(board: Optional[str] = None):
-    """Connect to the already-normalised ``board`` (``None`` = active). ``init_db`` is
-    idempotent; running it here lets a fresh install self-heal if POST /tasks arrives first."""
-    try:
-        kanban_db.init_db(board=board)
-    except Exception as exc:
-        log.warning("kanban init_db failed: %s", exc)
+    """Connect to the already-normalised ``board`` (``None`` = active).
+
+    ``connect`` runs the schema/migration pass and the integrity probe the first time
+    this process opens a path (so a fresh install still self-heals on its first
+    request) and skips them afterwards. Calling ``init_db`` here forced that pass on
+    every request: on a large board a full ``PRAGMA integrity_check`` per API call."""
     return kbc.connect(board=board)
 
 
@@ -221,15 +219,19 @@ def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[
         return {}
     row_ids = [r["id"] for r in rows]
 
-    def _rows_by_task(table: str) -> dict[str, list]:
+    task_filter = f"task_id IN ({_placeholders(row_ids)})"
+
+    def _rows_by_task(query: str) -> dict[str, list]:
         by_task: dict[str, list] = {tid: [] for tid in row_ids}
-        for row in conn.execute(
-            f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(row_ids)}) ORDER BY id", tuple(row_ids)):
-            by_task.setdefault(row["task_id"], []).append(row)
+        for row in conn.execute(query, row_ids):
+            by_task[row["task_id"]].append(row)
         return by_task
 
-    events_by_task = _rows_by_task("task_events")
-    runs_by_task = _rows_by_task("task_runs")
+    # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
+    # heartbeat log while preserving arrival order within each card's history.
+    events_by_task = _rows_by_task(
+        f"SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
+    runs_by_task = _rows_by_task(f"SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
     graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
     out: dict[str, list[dict]] = {}
     for r in rows:
@@ -523,6 +525,9 @@ def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
 @router.delete("/attachments/{attachment_id}")
 def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
+        attachment = kanban_db.get_attachment(conn, attachment_id)
+        if attachment is not None:
+            _managed_action_result(conn, board, attachment.task_id, 'remove_attachment')
         if kanban_db.delete_attachment(conn, attachment_id) is None:
             raise HTTPException(status_code=404, detail="attachment not found")
         return {"ok": True, "id": attachment_id}
@@ -611,7 +616,15 @@ def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)
-    return handler(conn, task_id, p)
+    from hermes_cli.daily_voice_contract import VoiceLedgerBusy
+    try:
+        return handler(conn, task_id, p)
+    except VoiceLedgerBusy:
+        raise _StatusRejected('Owner approval is busy. This completion attempt did not complete the task; try again later.') from None
+    except kanban_db.ArtifactPreservationError as exc:
+        if s != 'done':
+            raise
+        raise _StatusRejected(f'This completion attempt did not complete the task: {exc}') from None
 
 
 def _set_priority(conn, task_id: str, priority: int, board: Optional[str]) -> None:
@@ -693,6 +706,10 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
+        managed = _managed_patch(conn, board, task_id, payload)
+        if managed is not None:
+            updated = kanban_db.get_task(conn, task_id)
+            return {"task": _task_dict(updated) if updated else None, "manager_action": managed}
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
@@ -719,6 +736,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
+        _managed_action_result(conn, board, task_id, "delete")
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
         return {"deleted": True, "task_id": task_id}
@@ -792,6 +810,103 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
     return True
 
 
+# --- Manager parity / durable feedback -------------------------------------
+
+def _is_managed_card(conn, task_id: str) -> bool:
+    from hermes_cli.kanban_actions import requires_managed_action_policy
+    task = kanban_db.get_task(conn, task_id)
+    return bool(task and requires_managed_action_policy(task, conn))
+
+
+def _managed_action_result(conn, board, task_id: str, action: str, params=None):
+    """Only managed cards share the manager facade; unrelated native routes stay native."""
+    if not _is_managed_card(conn, task_id):
+        return None
+    from hermes_cli.kanban_actions import manage_action
+    # Legacy HTTP routes allow omission; the facade intentionally does not.
+    # Use native active-board resolution, then verify the already-open DB so
+    # an env path pin or concurrent board switch cannot retarget the action.
+    board = board or kanban_db.get_current_board()
+    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
+    if Path(db_path).resolve() != kanban_db.kanban_db_path(board=board).resolve():
+        raise HTTPException(status_code=409, detail={"status": "blocked", "reason_code": "board_connection_mismatch",
+                                                   "task_id": task_id, "board": board})
+    result = manage_action(board=board, task_id=task_id, action=action, params=params)
+    if result['status'] not in {'ok', 'saved', 'available'}:
+        raise HTTPException(status_code=409, detail=result)
+    return result
+
+
+def _managed_patch(conn, board, task_id: str, payload):
+    if not _is_managed_card(conn, task_id):
+        return None
+    fields = payload.model_dump(exclude_unset=True)
+    if not fields:
+        return None
+    if set(fields) <= {'title', 'body', 'priority'}:
+        return _managed_action_result(conn, board, task_id, 'edit', fields)
+    if set(fields) == {'assignee'}:
+        return _managed_action_result(conn, board, task_id, 'reassign', fields)
+    if fields.get('status') in {'ready', 'archived', 'todo', 'triage'}:
+        if set(fields) != {'status'}:
+            raise HTTPException(status_code=409, detail={"status": "blocked", "reason_code": "combined_managed_mutation_refused",
+                                                       "board": board, "task_id": task_id})
+        action = {'ready': 'ready', 'archived': 'archive'}.get(fields['status'], 'status')
+        return _managed_action_result(conn, board, task_id, action)
+    if any(k in fields for k in ('model_override', 'provider_override', 'clear_model_override',
+                                  'reasoning_effort', 'clear_reasoning_effort')):
+        return _managed_action_result(conn, board, task_id, 'model_override')
+    # Existing lifecycle operations retain native approval/review/run checks.
+    if (fields.get('status') in {'done', 'blocked', 'scheduled', 'review'}
+            and set(fields) <= {'status', 'summary', 'metadata', 'result', 'block_reason'}):
+        return None
+    raise HTTPException(status_code=409, detail={"status": "blocked", "reason_code": "combined_managed_mutation_refused",
+                                               "board": board, "task_id": task_id})
+
+class ManageActionBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    action: str
+    board: str = Field(min_length=1)
+    task_id: Optional[str] = None
+    params: Optional[dict[str, Any]] = None
+    expected_run_id: Optional[int] = Field(None, ge=1)
+    idempotency_key: Optional[str] = Field(None, min_length=1, max_length=256)
+
+
+@router.post("/manage")
+def manage_action_endpoint(payload: ManageActionBody):
+    """Same native policy envelope as the orchestrator tool; dashboard auth is host-owned."""
+    from hermes_cli.kanban_actions import manage_action
+    return manage_action(**payload.model_dump())
+
+
+@router.get("/capabilities")
+def manager_capabilities():
+    from hermes_cli.kanban_actions import action_parity_manifest
+    return {"capabilities": action_parity_manifest()}
+
+
+class FeedbackBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    body: str = Field(min_length=1)
+    expected_revision: Optional[int] = Field(None, ge=0)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+
+@router.post("/tasks/{task_id}/feedback")
+def save_task_feedback(task_id: str, payload: FeedbackBody, board: str = Query(..., min_length=1)):
+    """Persist/read back a native comment before optional manager handling; never reclaim."""
+    from hermes_cli.kanban_actions import save_feedback
+    with _board_conn(board) as (resolved, conn), _value_error_400():
+        _require_task(conn, task_id)
+        result = save_feedback(conn, board=resolved or kanban_db.DEFAULT_BOARD, task_id=task_id,
+                               **payload.model_dump())
+    if result["status"] != "saved":
+        code = 404 if result["status"] == "missing" else 409
+        raise HTTPException(status_code=code, detail=result)
+    return result
+
+
 # --- Comments / links -------------------------------------------------------
 
 class CommentBody(BaseModel):
@@ -824,12 +939,16 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
+        managed = _managed_action_result(conn, board, child_id, 'unlink', {'parent_id': parent_id})
+        if managed is not None:
+            return {"ok": True, "manager_action": managed}
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
+    _managed_action_result(conn, board, tid, 'bulk')
     if payload.archive and not kanban_db.archive_task(conn, tid):
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
@@ -905,7 +1024,8 @@ def list_diagnostics(
                 "diagnostics": dl})
         sev_idx = {s: i for i, s in enumerate(kd.SEVERITY_ORDER)}
         out.sort(key=lambda row: (
-            -sev_idx.get(row["diagnostics"][0].get("severity"), -1), -(row["diagnostics"][0].get("last_seen_at") or 0)))
+            -sev_idx.get(row["diagnostics"][0].get("severity"), -1) if row["diagnostics"] else 1,
+            -(row["diagnostics"][0].get("last_seen_at") or 0) if row["diagnostics"] else 0))
         return {"diagnostics": out, "count": sum(len(d["diagnostics"]) for d in out)}
 
 
@@ -994,6 +1114,7 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
         r = _require_run(conn, run_id)
         if r.ended_at is not None:
             raise _conflict(f"run {run_id} already ended")
+        _managed_action_result(conn, board, r.task_id, 'stop_replace')
         if not kanban_db.reclaim_task(conn, r.task_id, reason=payload.reason):
             raise _conflict(f"cannot terminate run {run_id}: task {r.task_id} is no longer in a reclaimable state")
         return {"ok": True, "run_id": run_id, "task_id": r.task_id}
@@ -1010,6 +1131,7 @@ def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[st
     """Release an active worker claim without waiting for the claim TTL
     (``hermes kanban reclaim <task_id> --reason ...``)."""
     with _board_conn(board) as (board, conn):
+        _managed_action_result(conn, board, task_id, 'reclaim')
         if not kanban_db.reclaim_task(conn, task_id, reason=payload.reason):
             raise _conflict(f"cannot reclaim {task_id}: not in a claimable state (not running, or unknown id)")
         return {"ok": True, "task_id": task_id}
@@ -1026,6 +1148,8 @@ class SpecifyBody(BaseModel):
 def specify_task_endpoint(task_id: str, payload: SpecifyBody, board: Optional[str] = Query(None)):
     """Flesh out a triage task via the auxiliary LLM (``hermes kanban specify``). Non-OK is NOT
     an HTTP error — the UI renders the reason inline. Sync ``def`` → runs in the threadpool."""
+    with _board_conn(board) as (resolved, conn):
+        _managed_action_result(conn, resolved, task_id, 'specify_aux')
     outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
     return {"ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason, "new_title": outcome.new_title}
 
@@ -1041,6 +1165,11 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
     """Reassign to another profile, optionally reclaiming first
     (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
     with _board_conn(board) as (board, conn):
+        managed = _managed_action_result(conn, board, task_id,
+            'reclaim' if payload.reclaim_first else 'reassign', {'assignee': payload.profile})
+        if managed is not None:
+            return {"ok": True, "task_id": task_id, "assignee": payload.profile or None,
+                    "manager_action": managed}
         ok = kanban_db.reassign_task(
             conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first), reason=payload.reason)
         if not ok:
@@ -1079,6 +1208,7 @@ def estimate_task_endpoint(task_id: str, board: Optional[str] = Query(None)):
     """Estimate for an existing task; ``{ok, est_tokens, complexity, rationale, model}``."""
     with _board_conn(board) as (board, conn):
         task = _require_task(conn, task_id)
+        _managed_action_result(conn, board, task_id, 'estimate')
     return _run_estimate(task.title, task.body, task_id=task_id)
 
 

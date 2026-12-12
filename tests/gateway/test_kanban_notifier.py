@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 
 from gateway.config import Platform
@@ -23,6 +24,30 @@ class RecordingAdapter:
     async def handle_message(self, event):
         self.handled.append(event)
         event._gateway_accepted = True
+
+
+def test_gave_up_notice_handles_bad_attempt_counts(monkeypatch):
+    from gateway import kanban_watchers_notifier as notifier
+
+    def render(key, **values):
+        return f"{key}:{values.get('count', '')}"
+
+    monkeypatch.setattr(notifier, "t", render)
+    notification = SimpleNamespace(head="head", task_id="fixture")
+    cases = [
+        ({"infrastructure_attempts": 3, "failures": 1}, "failed_n_times:3"),
+        ({"infrastructure_attempts": "bad", "failures": 2}, "failed_n_times:2"),
+        ({"infrastructure_attempts": True, "failures": None}, "kept_failing:"),
+        ({"infrastructure_attempts": 3.5, "failures": "bad"}, "kept_failing:"),
+    ]
+    for payload, expected in cases:
+        seen = []
+        def capture(key, **values):
+            seen.append(render(key, **values))
+            return render(key, **values)
+        monkeypatch.setattr(notifier, "t", capture)
+        notifier._fmt_gave_up(SimpleNamespace(payload=payload), notification)
+        assert any(expected in item for item in seen)
 
 
 class DisconnectedAdapters(dict):
@@ -65,6 +90,32 @@ def _create_completed_subscription(summary="done once"):
         return tid
     finally:
         conn.close()
+
+
+def test_unapproved_voice_claim_wakes_once_without_network(tmp_path, monkeypatch):
+    """An actual refusal event reaches the native wake consumer once in a fake adapter."""
+    from gateway.kanban_watchers_notifier import TERMINAL_KINDS
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path / 'voice-refusal.db'))
+    kb.init_db()
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title='voice fixture', assignee='madhatter',
+            tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'a'*64, initial_status='blocked')
+        kbn.add_notify_sub(conn, task_id=tid, platform='telegram', chat_id='fixture-chat',
+                           user_id='fixture-owner', chat_type='dm', delivery_mode='wake')
+        kbn.claim_unseen_events_for_sub(conn, task_id=tid, platform='telegram', chat_id='fixture-chat',
+                                        thread_id='', kinds=TERMINAL_KINDS)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+        assert kb.claim_task(conn, tid) is None
+    adapter = RecordingAdapter()
+    with monkeypatch.context() as tick:
+        asyncio.run(_run_one_notifier_tick(tick, _make_runner(adapter)))
+    assert len(adapter.handled) == 1
+    assert len(adapter.sent) == 0
+    with monkeypatch.context() as tick:
+        asyncio.run(_run_one_notifier_tick(tick, _make_runner(adapter)))
+    assert len(adapter.handled) == 1
 
 
 def _unseen_terminal_events(tid):

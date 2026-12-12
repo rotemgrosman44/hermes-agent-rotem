@@ -117,14 +117,22 @@ def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
 
 _ANCHORLESS_WARNED: set[tuple] = set()
 
+# Chat types whose ``chat_id`` is the thread's own id, not the conversation it lives in: only those
+# rows need a recorded ``parent_chat_id`` to be placed under a channel-level route.
+_THREAD_CHAT_TYPES = frozenset({"thread", "forum", "forum_post", "forum-post", "topic"})
+
+
+def _chat_type_of(sub: dict, metadata: dict) -> str:
+    """The subscription's chat type, normalized; ``""`` when the row records none."""
+    return str(sub.get("chat_type") or metadata.get("chat_type") or "").strip().lower()
+
 
 def _warn_anchorless_thread_sub_once(sub: dict, platform: str) -> None:
     """A thread-shaped subscription without ``parent_chat_id`` cannot match a channel-level
     ``profile_routes`` entry, so the fail-closed route gate skips it on every tick. Say so ONCE per
     row at WARNING — a subscription that can never deliver was invisible below DEBUG (#110919)."""
     metadata = sub.get("delivery_metadata") or {}
-    thread_like = bool(sub.get("thread_id")) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic"}
+    thread_like = bool(sub.get("thread_id")) or _chat_type_of(sub, metadata) in _THREAD_CHAT_TYPES
     if not thread_like or metadata.get("parent_chat_id"):
         return
     key = (sub.get("task_id"), platform, sub.get("chat_id"), sub.get("thread_id") or "")
@@ -183,9 +191,19 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
     parent = metadata.get("parent_chat_id")
     chat, thread = sub.get("chat_id"), sub.get("thread_id") or None
     user_id = sub.get("user_id") or None
-    thread_like = bool(thread) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic",
-    }
+    chat_type = _chat_type_of(sub, metadata)
+    thread_like = bool(thread) or chat_type in _THREAD_CHAT_TYPES
+    # The anchor a channel route may stand in for. Only a KNOWN non-thread ``chat_type`` proves
+    # ``chat`` is the conversation a thread lives in: a DM or a channel carries its own parent, so
+    # only a route that really names that chat may claim it — standing the ROUTE's chat in instead
+    # let any channel route on the platform match itself and refuse a DM thread the default profile
+    # owns (#151520). Known means supplied by the subscriber (``add_notify_sub`` copies it into the
+    # metadata): the row column defaults to 'dm' when none was given, so a CLI Discord thread row
+    # storing the thread's own id in ``chat_id`` would read as hosted. Such a row, and an untyped
+    # legacy one, has no knowable parent and the ordered gate keeps its historical assumption: an
+    # earlier channel route is never skipped (#110919).
+    stated_type = str(metadata.get("chat_type") or "").strip().lower()
+    hosted_parent = chat if thread_like and stated_type and stated_type not in _THREAD_CHAT_TYPES else None
     # Preserve canonical route order, including equal-specificity ties. An older
     # row missing an anchor must not skip a potentially winning route. Reuse the
     # route's matcher (including platform-specific identity aliases), not a second
@@ -205,7 +223,8 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
             served = {name for name, _home in _multiplex_profile_homes(config)}
             return primary if profile in served else None
         if route.matches(platform.value, guild_id=guild or route.guild_id, chat_id=chat,
-                         thread_id=thread, parent_chat_id=parent or (route.chat_id if thread_like else None),
+                         thread_id=thread,
+                         parent_chat_id=parent or hosted_parent or (route.chat_id if thread_like else None),
                          user_id=user_id or route.user_id):
             return None
     # A stateless (api_server) subscription carries a RAW session id, not a routable chat, so no
@@ -452,8 +471,17 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
 def _fmt_gave_up(ev, n) -> tuple:
     # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
     # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
-    failures = _payload(ev, "failures")
-    count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
+    # Scoped Daily Desk infrastructure retries have a separate counter from
+    # the ordinary task-failure breaker; report the actual number attempted.
+    attempts = _payload(ev, "infrastructure_attempts")
+    failures = attempts if type(attempts) is int and 1 <= attempts <= 100 else _payload(ev, "failures")
+    try:
+        failures = int(failures)
+        if failures < 1:
+            failures = 0
+    except (TypeError, ValueError, OverflowError):
+        failures = 0
+    count = (t("gateway.kanban.ping.failed_n_times", count=failures) if failures
              else t("gateway.kanban.ping.kept_failing"))
     last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
@@ -576,6 +604,16 @@ class _KanbanNotification:
         task, sub = self.task, self.sub
         self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
         self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
+        # A bounded Daily Desk voice-task halt is an owner-facing workflow
+        # outcome, not a routine background diagnostic. Preserve the exact
+        # observed attempt count in the wake without exposing error strings.
+        voice_halts = [ev for ev in self.d['events'] if ev.kind == 'gave_up'
+                       and (ev.payload or {}).get('daily_voice_halt') is True
+                       and (ev.payload or {}).get('infrastructure') is True
+                       and type((ev.payload or {}).get('infrastructure_attempts')) is int
+                       and 1 <= ev.payload['infrastructure_attempts'] <= 100]
+        if voice_halts:
+            self.wake_diagnostic = False
         if not self.wake_kinds:
             return
         if self.is_push_adapter:
@@ -599,6 +637,31 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        if voice_halts:
+            count = voice_halts[-1].payload['infrastructure_attempts']
+            synth += (f'\nDaily Desk: the approved task stopped after {count} infrastructure start failures. '
+                      'Tell the owner it is stopped, report the count, and do not claim a repair.')
+        if 'completed' in self.wake_kinds and task:
+            from hermes_cli.kanban_db import is_daily_voice_task
+            if is_daily_voice_task(task):
+                try:
+                    from hermes_cli.profiles import resolve_profile_env
+                    from hermes_cli.daily_voice_contract import authorized_scope
+                    scope = authorized_scope(resolve_profile_env('madhatter'), task)
+                except Exception:
+                    scope = None
+                if scope == 'internal_readonly_draft':
+                    synth += ('\nDaily Desk: use kanban_attachments to locate the completed task draft, '
+                              'read and review the attachment, then present the owner with the result '
+                              'and send the artifact through the existing Telegram conversation if available. '
+                              'If the file or delivery is unavailable, report that clearly; do not claim delivery.')
+                elif scope == 'proposed_operation_v1':
+                    synth += ('\nDaily Desk: inspect the recorded outcome and evidence for the approved operation. '
+                              'Report verified effects and remaining uncertainty separately; do not imply '
+                              'that completion, external delivery or reversal has been independently verified.')
+                else:
+                    synth += ('\nDaily Desk: the approval scope could not be verified. '
+                              'Do not claim execution or delivery; report the verification gap.')
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
 
     def _log_woke(self) -> None:
@@ -669,7 +732,8 @@ class _KanbanNotification:
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
-                               notification_category="diagnostic" if self.wake_diagnostic else "result")
+                               notification_category="diagnostic" if self.wake_diagnostic else "result",
+                               display_text=self.synth.partition("\n")[0])
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
@@ -767,7 +831,22 @@ class _KanbanNotification:
 
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
-        async with self._owner_scope():
+        from gateway.profile_routing import ProfileRouteRejected
+        try:
+            owner_scope = self._owner_scope()
+        except ProfileRouteRejected as exc:
+            # Never ping/wake under the launch profile. A parked profile may be served again; a
+            # deleted one counts as a failure so its subscription is eventually dropped.
+            from hermes_cli.profiles import profile_exists
+            if profile_exists(self.sub_profile):
+                await self.rewind()
+            else:
+                await self.delivery_failed(
+                    "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
+                    (self.task_id, self.platform_str),
+                    "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
+            return
+        async with owner_scope:
             if not await self._send_pings():
                 return
             # All text pings delivered (or skipped for non-push / wake-only).

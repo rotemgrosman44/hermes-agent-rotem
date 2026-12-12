@@ -154,6 +154,13 @@ type KanbanMessages = {
   deliveredLive: string
   requeueWithNote: string
   notePosted: string
+  commentSaved: string
+  managerNotified: string
+  revisionQueued: string
+  feedbackRunStarted: string
+  sendManagerFeedback: string
+  managedFeedbackHelp: string
+  runInputs: string
   activity: (n: number) => string
   runs: (n: number) => string
   workerLog: string
@@ -174,6 +181,11 @@ type KanbanMessages = {
   /** Tooltip on the page-header trigger — names the ACTION, since the visible
    *  text is the board's own name and reads as a static label otherwise. */
   switchBoard: string
+  pinBoard: string
+  unpinBoard: string
+  /** Accessible name of the pinned-tab strip. */
+  pinnedBoards: string
+  pinnedBoardsHint: string
   newBoardDots: string
   // Menu labels are bare verbs — the board they act on is the one named in the
   // switcher's trigger. The nouns come back for the native file-dialog and
@@ -389,6 +401,13 @@ export const en: KanbanMessages = {
   deliveredLive: 'Delivered to the running worker within a few seconds.',
   requeueWithNote: 'Requeue with note',
   notePosted: 'Note posted — worker requeued',
+  commentSaved: 'Comment saved',
+  managerNotified: 'Manager notified',
+  revisionQueued: 'Revision queued',
+  feedbackRunStarted: 'Revision running',
+  sendManagerFeedback: 'Send feedback to manager',
+  managedFeedbackHelp: 'Feedback goes to the main manager for review; it does not directly restart a worker.',
+  runInputs: 'Run input references',
   activity: n => `Activity · ${n}`,
   runs: n => `Runs · ${n}`,
   workerLog: 'Worker log',
@@ -406,6 +425,10 @@ export const en: KanbanMessages = {
   board: 'Board',
   newBoard: 'New board',
   switchBoard: 'Switch board',
+  pinBoard: 'Pin board',
+  unpinBoard: 'Unpin board',
+  pinnedBoards: 'Pinned boards',
+  pinnedBoardsHint: 'Drag to reorder, or press Alt + Left/Right',
   newBoardDots: 'New board…',
   exportDots: 'Export…',
   importDots: 'Import…',
@@ -616,6 +639,13 @@ const ja: KanbanMessages = {
   deliveredLive: '数秒以内に実行中のワーカーへ届きます。',
   requeueWithNote: 'メモを付けて再キュー',
   notePosted: 'メモを投稿しました — ワーカーを再キューしました',
+  commentSaved: 'コメントを保存しました',
+  managerNotified: 'マネージャーに通知しました',
+  revisionQueued: '修正をキューに追加しました',
+  feedbackRunStarted: '修正を実行中',
+  sendManagerFeedback: 'マネージャーにフィードバックを送信',
+  managedFeedbackHelp: 'フィードバックはメインマネージャーが確認します。ワーカーを直接再起動しません。',
+  runInputs: '実行入力の参照',
   activity: n => `アクティビティ・${n}`,
   runs: n => `実行・${n}`,
   workerLog: 'ワーカーログ',
@@ -633,6 +663,10 @@ const ja: KanbanMessages = {
   board: 'ボード',
   newBoard: '新しいボード',
   switchBoard: 'ボードを切り替え',
+  pinBoard: 'ボードを固定',
+  unpinBoard: 'ボードの固定を解除',
+  pinnedBoards: '固定したボード',
+  pinnedBoardsHint: 'ドラッグ、または Alt + 左右キーで並べ替え',
   newBoardDots: '新しいボード…',
   exportDots: 'エクスポート…',
   importDots: 'インポート…',
@@ -841,6 +875,13 @@ const zh: KanbanMessages = {
   deliveredLive: '几秒内送达运行中的工作单元。',
   requeueWithNote: '附带备注重新入队',
   notePosted: '备注已发布 — 工作单元已重新入队',
+  commentSaved: '评论已保存',
+  managerNotified: '已通知管理者',
+  revisionQueued: '修订已入队',
+  feedbackRunStarted: '修订正在运行',
+  sendManagerFeedback: '向管理者发送反馈',
+  managedFeedbackHelp: '反馈交由主管理者审核，不会直接重启工作单元。',
+  runInputs: '运行输入引用',
   activity: n => `活动・${n}`,
   runs: n => `运行・${n}`,
   workerLog: '工作单元日志',
@@ -858,6 +899,10 @@ const zh: KanbanMessages = {
   board: '面板',
   newBoard: '新建面板',
   switchBoard: '切换面板',
+  pinBoard: '固定面板',
+  unpinBoard: '取消固定面板',
+  pinnedBoards: '已固定面板',
+  pinnedBoardsHint: '拖动或按 Alt + 左/右方向键重新排序',
   newBoardDots: '新建面板…',
   exportDots: '导出…',
   importDots: '导入…',
@@ -1065,6 +1110,13 @@ const zhHant: KanbanMessages = {
   deliveredLive: '幾秒內送達執行中的工作單元。',
   requeueWithNote: '附上備註重新排入佇列',
   notePosted: '備註已發布 — 工作單元已重新排入佇列',
+  commentSaved: '留言已儲存',
+  managerNotified: '已通知管理者',
+  revisionQueued: '修訂已排入佇列',
+  feedbackRunStarted: '修訂正在執行',
+  sendManagerFeedback: '向管理者傳送回饋',
+  managedFeedbackHelp: '回饋交由主管理者審核，不會直接重啟工作單元。',
+  runInputs: '執行輸入參照',
   activity: n => `活動・${n}`,
   runs: n => `執行・${n}`,
   workerLog: '工作單元日誌',
@@ -1082,6 +1134,10 @@ const zhHant: KanbanMessages = {
   board: '面板',
   newBoard: '新增面板',
   switchBoard: '切換面板',
+  pinBoard: '釘選面板',
+  unpinBoard: '取消釘選面板',
+  pinnedBoards: '已釘選面板',
+  pinnedBoardsHint: '拖曳或按 Alt + 左/右方向鍵重新排序',
   newBoardDots: '新增面板…',
   exportDots: '匯出…',
   importDots: '匯入…',

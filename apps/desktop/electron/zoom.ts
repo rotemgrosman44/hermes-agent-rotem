@@ -5,7 +5,7 @@
  * Chromium actual-size baseline); Chromium's internal unit is the zoom level,
  * where factor = 1.2 ^ level.
  *
- * Rotem's Omarchy build ships with a 125% readable baseline, exposed as an
+ * This Omarchy build ships with a 125% readable baseline, exposed as an
  * ordinary Appearance preset and reset target.
  */
 

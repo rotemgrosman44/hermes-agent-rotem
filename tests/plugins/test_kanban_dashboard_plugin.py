@@ -84,6 +84,38 @@ def test_board_empty(client):
 # POST /tasks then GET /board sees it
 # ---------------------------------------------------------------------------
 
+def test_dashboard_reports_busy_voice_ledger_without_completing(client, monkeypatch):
+    from hermes_cli.daily_voice_contract import VoiceLedgerBusy
+    task = client.post('/api/plugins/kanban/tasks', json={'title':'fixture'}).json()['task']
+    def busy(*args, **kwargs):
+        raise VoiceLedgerBusy('fixture')
+    monkeypatch.setattr(kb, 'complete_task', busy)
+    response = client.patch(f"/api/plugins/kanban/tasks/{task['id']}",
+                            json={'status':'done', 'summary':'fixture result'})
+    assert response.status_code == 400
+    assert 'did not complete' in response.text
+    assert client.get(f"/api/plugins/kanban/tasks/{task['id']}").json()['task']['status'] != 'done'
+
+
+def test_dashboard_real_busy_ledger_leaves_voice_card_unchanged(client, kanban_home, monkeypatch):
+    from hermes_cli import profiles
+    from hermes_cli.daily_voice_contract import voice_ledger_lock
+    profile = kanban_home/'profiles'/'madhatter'
+    (profile/'daily-desk').mkdir(parents=True)
+    monkeypatch.setattr(profiles, 'resolve_profile_env', lambda name: str(profile))
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title='fixture', assignee='madhatter', initial_status='blocked',
+            tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'a'*64)
+    with voice_ledger_lock(profile):
+        response = client.patch(f'/api/plugins/kanban/tasks/{tid}',
+                                json={'status':'done', 'summary':'fixture result'})
+    assert response.status_code == 400
+    assert 'did not complete' in response.text
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == 'blocked'
+
+
 def test_create_task_appears_on_board(client):
     r = client.post(
         "/api/plugins/kanban/tasks",
@@ -522,6 +554,7 @@ def test_ws_events_rejects_when_token_required(tmp_path, monkeypatch):
     stub = types.SimpleNamespace(
         _SESSION_TOKEN="secret-xyz",
         _ws_auth_ok=_fake_ws_auth_ok,
+        _ws_request_is_allowed=lambda ws: True,
     )
     monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", stub)
     monkeypatch.setattr(hermes_cli, "web_server_chat", stub, raising=False)
@@ -552,6 +585,36 @@ def test_ws_events_rejects_when_token_required(tmp_path, monkeypatch):
     # The bug symptom was a traceback; we don't assert on stderr because
     # capturing asyncio's internal "exception was never retrieved" logging
     # is flaky. The assertion that matters is: no CancelledError escaped.
+
+def test_ws_events_applies_the_dashboard_host_origin_guard(kanban_home, monkeypatch):
+    """The route runs ``_ws_request_is_allowed`` itself after the credential check. In the
+    dashboard ``PluginApiWebSocketGate`` already refuses a foreign Origin before routing; this
+    bare app has no middleware, so it pins the route's own check (defence in depth)."""
+    from starlette.websockets import WebSocketDisconnect
+
+    from hermes_cli import web_server, web_server_chat
+
+    monkeypatch.setattr(web_server_chat, "_ws_auth_ok", lambda ws: True)
+    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    c = TestClient(app)
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with c.websocket_connect(
+            "/api/plugins/kanban/events",
+            headers={"host": "127.0.0.1:9119", "origin": "http://evil.example"},
+        ):
+            pass
+    assert exc.value.code == 1008
+
+    with c.websocket_connect(
+        "/api/plugins/kanban/events",
+        headers={"host": "127.0.0.1:9119", "origin": "http://127.0.0.1:9119"},
+    ) as ws:
+        assert ws is not None
+
 
 # ---------------------------------------------------------------------------
 # Bulk actions
@@ -967,6 +1030,80 @@ def test_reassign_endpoint_switches_profile(client):
 # Diagnostics endpoint (/api/plugins/kanban/diagnostics)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("analyze", [False, True])
+def test_board_read_cost_does_not_grow_with_heartbeat_history(client, monkeypatch, analyze):
+    api = sys.modules["hermes_dashboard_plugin_kanban_test"]
+    with contextlib.closing(kbc.connect()) as conn:
+        task = kb.create_task(conn, title="Completed card")
+        kb.complete_task(conn, task, summary="Finished follow-up t_ffff00001234")
+
+    instructions = 0
+    open_board = api._board_conn
+
+    def count_steps():
+        nonlocal instructions
+        instructions += 100
+        return 0
+
+    @contextlib.contextmanager
+    def measured_board(board):
+        with open_board(board) as (slug, conn):
+            conn.set_progress_handler(count_steps, 100)
+            try:
+                yield slug, conn
+            finally:
+                conn.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(api, "_board_conn", measured_board)
+
+    def read_card():
+        nonlocal instructions
+        instructions = 0
+        data = client.get("/api/plugins/kanban/board").json()
+        done = next(col for col in data["columns"] if col["name"] == "done")
+        assert done["tasks"][0]["diagnostics"][0]["data"]["phantom_refs"] == ["t_ffff00001234"]
+        return data["latest_event_id"], instructions
+
+    tail_before, steps_before = read_card()
+    with contextlib.closing(kbc.connect()) as conn:
+        with kb.write_txn(conn):
+            conn.executemany(
+                "INSERT INTO task_events(task_id, kind, created_at) VALUES (?, 'heartbeat', 1)",
+                [(task,)] * 5000,
+            )
+        if analyze:
+            conn.execute("ANALYZE")
+
+    tail_after, steps_after = read_card()
+    assert tail_after == tail_before + 5000
+    # Count SQLite VM work, independent of the machine's speed. Even one
+    # instruction per historical heartbeat would exceed this margin.
+    assert steps_after <= steps_before + 1000, (steps_before, steps_after)
+
+
+def test_board_clears_only_warnings_that_arrived_before_an_edit(client):
+    old_phantom = "t_aaaa00000001"
+    new_phantom = "t_bbbb00000002"
+    with contextlib.closing(kbc.connect()) as conn:
+        task_id = kb.create_task(conn, title="Check completion references")
+        # IDs follow insertion order even when the clock moves backwards.
+        with kb.write_txn(conn):
+            conn.executemany(
+                "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+                [
+                    (task_id, "completion_blocked_hallucination", json.dumps({"phantom_cards": [old_phantom]}), 300),
+                    (task_id, "edited", None, 200),
+                    (task_id, "completion_blocked_hallucination", json.dumps({"phantom_cards": [new_phantom]}), 100),
+                ],
+            )
+
+    response = client.get("/api/plugins/kanban/board")
+    assert response.status_code == 200
+    card = next(card for col in response.json()["columns"] for card in col["tasks"] if card["id"] == task_id)
+    warnings = [d["data"]["phantom_ids"] for d in card["diagnostics"] if d["kind"] == "hallucinated_cards"]
+    assert warnings == [[new_phantom]]
+
+
 def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     conn = kbc.connect()
     try:
@@ -1195,7 +1332,8 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
     def _fake_ws_auth_ok(ws):
         return ws.query_params.get("token", "") == "secret-xyz"
 
-    stub = types.SimpleNamespace(_SESSION_TOKEN="secret-xyz", _ws_auth_ok=_fake_ws_auth_ok)
+    stub = types.SimpleNamespace(
+        _SESSION_TOKEN="secret-xyz", _ws_auth_ok=_fake_ws_auth_ok, _ws_request_is_allowed=lambda ws: True)
     monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", stub)
     monkeypatch.setattr(hermes_cli, "web_server_chat", stub, raising=False)
 
@@ -1259,3 +1397,191 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
         "/api/plugins/kanban/events?token=secret-xyz&board=alive"
     ) as ws:
         assert ws is not None
+
+
+# Manager parity adapters: isolated native rows, no model or dispatcher.
+def test_manager_capabilities_and_authority_gate(client, monkeypatch):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_context_allowed', lambda: True)
+    manifest = client.get('/api/plugins/kanban/capabilities').json()['capabilities']
+    assert any(r['action'] == 'estimate' and r['reason_code'] == 'spend_authority_required' for r in manifest)
+    denied = client.post('/api/plugins/kanban/manage', json={'board': 'default', 'action': 'delete', 'task_id': 't_fixture'})
+    assert denied.status_code == 200
+    assert denied.json()['reason_code'] == 'destructive_authority_required'
+    forged = client.post('/api/plugins/kanban/manage', json={'board': 'default', 'action': 'delete', 'approved': True})
+    assert forged.status_code == 422
+    assert client.post('/api/plugins/kanban/manage', json={'action': 'capabilities'}).status_code == 422
+
+
+def test_feedback_endpoint_native_readback_and_retry(client, monkeypatch):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_active_profile', lambda: 'default')
+    task = client.post('/api/plugins/kanban/tasks', json={'title': 'feedback fixture'}).json()['task']
+    path = f"/api/plugins/kanban/tasks/{task['id']}/feedback?board=default"
+    body = {'body': '  הערה מדויקת\nשורה שנייה  ', 'idempotency_key': 'http-feedback-1'}
+    first = client.post(path, json=body)
+    assert first.status_code == 200, first.text
+    result = first.json()
+    assert result['comment']['body'] == 'הערה מדויקת\nשורה שנייה'
+    assert result['manager_feedback']['manager_notified'] is False
+    assert result['manager_feedback']['reason_code'] == 'unmanaged_comment_only'
+    retry = client.post(path, json=body)
+    assert retry.json()['comment']['id'] == result['comment']['id']
+    conflict = client.post(path, json={**body, 'body': 'different'})
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['reason_code'] == 'idempotency_conflict'
+    with kbc.connect_closing() as conn:
+        assert len(kb.list_comments(conn, task['id'])) == 1
+
+
+def test_feedback_endpoint_managed_callback_missing_and_failure(client, monkeypatch):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_active_profile', lambda: 'madhatter')
+    monkeypatch.setattr(actions, '_MANAGED_FEEDBACK_HANDLERS', {})
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title='managed callback fixture', assignee='madhatter', initial_status='blocked',
+            tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'b' * 64)
+    monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **kw: pytest.fail('feedback must not reclaim'))
+    path = f'/api/plugins/kanban/tasks/{tid}/feedback?board=default'
+    first = client.post(path, json={'body': 'note', 'expected_revision': 1, 'idempotency_key': 'managed-http-1'})
+    assert first.status_code == 200, first.text
+    assert first.json()['manager_feedback']['reason_code'] == 'manager_handler_unavailable'
+    def handler(**kwargs):
+        with kbc.connect_closing() as conn:
+            assert any(c.id == kwargs['comment_id'] for c in kb.list_comments(conn, tid))
+        assert kwargs['source'] == 'dashboard'
+        raise RuntimeError('fixture manager failure')
+    dispose = actions.register_managed_feedback_handler('madhatter', handler)
+    try:
+        second = client.post(path, json={'body': 'another', 'idempotency_key': 'managed-http-2'})
+        assert second.status_code == 200, second.text
+        assert second.json()['manager_feedback']['reason_code'] == 'manager_handler_failed'
+        assert second.json()['comment']['id'] != first.json()['comment']['id']
+    finally:
+        dispose()
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.status == 'blocked'
+        assert len(kb.list_comments(conn, tid)) == 2
+
+
+def test_feedback_endpoint_forbids_identity_and_requires_board(client):
+    task = client.post('/api/plugins/kanban/tasks', json={'title': 'schema fixture'}).json()['task']
+    path = f"/api/plugins/kanban/tasks/{task['id']}/feedback"
+    payload = {'body': 'text', 'idempotency_key': 'schema-1'}
+    assert client.post(path, json=payload).status_code == 422
+    assert client.post(path + '?board=default', json={**payload, 'author': 'owner'}).status_code == 422
+    assert client.post(path + '?board=default', json={**payload, 'expected_revision': -1}).status_code == 422
+    assert client.post(path + '?board=default', json={'body': 'text'}).status_code == 422
+
+
+def test_feedback_endpoint_wrong_board_never_resurrects(client):
+    response = client.post('/api/plugins/kanban/tasks/t_missing/feedback?board=nonexistent-board',
+                           json={'body': 'text', 'idempotency_key': 'missing-board'})
+    assert response.status_code == 404
+    assert not kb.board_exists('nonexistent-board')
+
+
+def test_managed_desktop_edit_shares_facade_policy_and_gates(client, monkeypatch):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_active_profile', lambda: 'madhatter')
+    monkeypatch.setattr(actions, '_context_allowed', lambda: True)
+    monkeypatch.setattr(actions, '_MANAGED_ACTION_POLICIES', {})
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title='managed mutation fixture', assignee='madhatter', initial_status='blocked',
+            tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'c' * 64)
+    path = f'/api/plugins/kanban/tasks/{tid}?board=default'
+    denied = client.patch(path, json={'body': 'new'})
+    assert denied.status_code == 409
+    assert denied.json()['detail']['reason_code'] == 'managed_policy_required'
+    assert client.patch(path, json={'status': 'archived', 'summary': 'must not bypass'}).status_code == 409
+    dispose = actions.register_managed_action_policy('madhatter', lambda **kw: {'status': 'allowed'})
+    try:
+        accepted = client.patch(path, json={'body': 'new'})
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()['task']['body'] == 'new'
+        assert accepted.json()['manager_action']['reason_code'] == 'applied'
+        for method, endpoint, payload, reason in [
+            ('delete', path, None, 'destructive_authority_required'),
+            ('patch', path, {'status': 'archived'}, 'native_atomic_run_fence_required'),
+            ('patch', path, {'model_override': 'no-spend'}, 'configuration_authority_required'),
+            ('post', f'/api/plugins/kanban/tasks/{tid}/reclaim?board=default', {}, 'native_atomic_run_fence_required'),
+            ('post', f'/api/plugins/kanban/tasks/{tid}/estimate?board=default', {}, 'spend_authority_required'),
+        ]:
+            response = client.request(method, endpoint, json=payload)
+            assert response.status_code == 409, response.text
+            assert response.json()['detail']['reason_code'] == reason
+    finally:
+        dispose()
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid) is not None
+
+
+@pytest.mark.parametrize('board', ['default', 'active-managed'])
+def test_managed_legacy_route_omitted_board_resolves_native_board(client, monkeypatch, board):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_active_profile', lambda: 'madhatter')
+    monkeypatch.setattr(actions, '_context_allowed', lambda: True)
+    monkeypatch.setattr(actions, '_MANAGED_ACTION_POLICIES', {})
+    if board != 'default':
+        kb.create_board(board)
+        kb.set_current_board(board)
+    with kbc.connect_closing(board=board) as conn:
+        tid = kb.create_task(conn, title='managed active-board fixture', assignee='madhatter',
+            initial_status='blocked', tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'd' * 64)
+    path = f'/api/plugins/kanban/tasks/{tid}'
+    denied = client.patch(path, json={'body': 'denied without policy'})
+    assert denied.status_code == 409, denied.text
+    assert denied.json()['detail']['reason_code'] == 'managed_policy_required'
+    observed = []
+    def policy(**kwargs):
+        observed.append(kwargs)
+        return {'status': 'allowed'}
+    dispose = actions.register_managed_action_policy('madhatter', policy)
+    try:
+        response = client.patch(path, json={'body': 'same resolved board'})
+    finally:
+        dispose()
+    assert response.status_code == 200, response.text
+    assert response.json()['manager_action']['board'] == board
+    assert observed == [{'board': board, 'task_id': tid, 'action': 'edit',
+                         'params': {'body': 'same resolved board'}}]
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.body == 'same resolved board'
+        assert kb.claim_task(conn, tid, claimer='fixture') is None
+    if board != 'default':
+        with kbc.connect_closing(board='default') as conn:
+            assert kb.get_task(conn, tid) is None
+
+
+def test_managed_legacy_route_refuses_connection_board_mismatch(client, monkeypatch):
+    from hermes_cli import kanban_actions as actions
+    monkeypatch.setattr(actions, '_active_profile', lambda: 'madhatter')
+    monkeypatch.setattr(actions, '_context_allowed', lambda: True)
+    monkeypatch.setattr(actions, '_MANAGED_ACTION_POLICIES', {})
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title='managed original DB', assignee='madhatter', initial_status='blocked',
+            tenant='madhatter-daily-desk', created_by='madhatter-daily-desk',
+            idempotency_key='daily-desk:approved-voice:' + 'e' * 64)
+    kb.create_board('different-db')
+    # Simulate a board switch after native connection resolution, not a forged
+    # caller-supplied board. The adapter must never reopen a different DB.
+    module = sys.modules['hermes_dashboard_plugin_kanban_test']
+    original = module._is_managed_card
+    def switch_after_connection(conn, task_id):
+        result = original(conn, task_id)
+        kb.set_current_board('different-db')
+        return result
+    monkeypatch.setattr(module, '_is_managed_card', switch_after_connection)
+    response = client.patch(f'/api/plugins/kanban/tasks/{tid}', json={'body': 'must not edit'})
+    assert response.status_code == 409, response.text
+    assert response.json()['detail']['reason_code'] == 'board_connection_mismatch'
+    with kbc.connect_closing(board='default') as conn:
+        task = kb.get_task(conn, tid)
+        assert task is not None and task.body != 'must not edit'
+    with kbc.connect_closing(board='different-db') as conn:
+        assert kb.get_task(conn, tid) is None

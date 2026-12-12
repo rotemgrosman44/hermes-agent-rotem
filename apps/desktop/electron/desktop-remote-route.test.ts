@@ -4,7 +4,7 @@ import { test } from 'vitest'
 
 import { normalizeRegistry, REGISTRY_VERSION } from './connection-registry'
 import { backendScopeKey } from './connection-registry'
-import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
+import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, resolveDesktopRemoteToken, v1SshTerminalPoolKey } from './desktop-remote-route'
 
 const tokenA = { encoding: 'plain', value: 'token-a' }
 const tokenB = { encoding: 'plain', value: 'token-b' }
@@ -460,4 +460,46 @@ test('launchMode=last-used does not force the registry primary before a local sp
   )
 
   assert.equal(route, null)
+})
+
+const envPair = { url: 'http://127.0.0.1:9119/', token: 'launch-only-test-token' }
+const registryRoute = { kind: 'remote', source: 'registry:loopback', authMode: 'token', url: 'http://127.0.0.1:9119' }
+const noSecret = () => null
+
+test('matching tokenless primary and direct registry reuse explicit environment without mutation', () => {
+  const before = JSON.stringify(registryRoute)
+
+  for (const source of ['registry', 'registry:loopback']) {
+    assert.equal(resolveDesktopRemoteToken({ ...registryRoute, source }, envPair, noSecret), envPair.token)
+  }
+
+  assert.equal(JSON.stringify(registryRoute), before)
+})
+
+test('registry environment authentication requires the complete exact URL', () => {
+  for (const url of ['http://other.test:9119', 'http://127.0.0.1:9120', 'http://127.0.0.1:9119/hermes',
+    'https://127.0.0.1:9119', 'http://user:password@127.0.0.1:9119', 'file:///tmp/test', 'broken://']) {
+    assert.equal(resolveDesktopRemoteToken({ ...registryRoute, url }, envPair, noSecret), null)
+  }
+})
+
+test('missing environment pair never lends registry authentication', () => {
+  for (const env of [{}, { url: envPair.url }, { token: envPair.token }]) {
+    assert.equal(resolveDesktopRemoteToken(registryRoute, env, noSecret), null)
+  }
+})
+
+test('stored and undecryptable credentials never borrow another credential', () => {
+  const token = { encoding: 'safeStorage', value: 'test-envelope' }
+  assert.equal(resolveDesktopRemoteToken({ ...registryRoute, token }, envPair, () => 'stored-test-token'), 'stored-test-token')
+  assert.equal(resolveDesktopRemoteToken({ ...registryRoute, token }, envPair, noSecret), null)
+})
+
+test('explicit overrides and other authentication transports never borrow launch authentication', () => {
+  for (const patch of [{ source: 'profile' }, { source: 'settings' }, { kind: 'cloud' }, { kind: 'ssh' },
+    { authMode: 'oauth' }, { headers: { 'X-Owner': 'other-context' } }]) {
+    assert.equal(resolveDesktopRemoteToken({ ...registryRoute, ...patch }, envPair, noSecret), null)
+  }
+
+  assert.equal(resolveDesktopRemoteToken({ ...registryRoute, source: 'env', token: 'explicit-test-token' }, envPair, noSecret), 'explicit-test-token')
 })

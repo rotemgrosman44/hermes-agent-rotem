@@ -53,6 +53,32 @@ let os: null | PluginOs = null
 /** Selected board slug ('' = the server's current board). Persisted. */
 export const $boardSlug = atom<string>('')
 
+/** Pinned board slugs, in tab order, for the active connection. Persisted. */
+export const $pinnedBoards = atom<string[]>([])
+
+export function setBoardPinned(slug: string, pinned: boolean): void {
+  const current = $pinnedBoards.get()
+
+  if (current.includes(slug) !== pinned) {
+    $pinnedBoards.set(pinned ? [...current, slug] : current.filter(item => item !== slug))
+  }
+}
+
+/** Move `slug` into `target`'s position. */
+export function movePinnedBoard(slug: string, target: string): void {
+  const next = [...$pinnedBoards.get()]
+  const from = next.indexOf(slug)
+  const to = next.indexOf(target)
+
+  if (from < 0 || to < 0 || from === to) {
+    return
+  }
+
+  next.splice(from, 1)
+  next.splice(to, 0, slug)
+  $pinnedBoards.set(next)
+}
+
 /** Whether the "how this board works" intro was dismissed. Persisted. */
 export const $introDismissed = atom<boolean>(false)
 
@@ -70,6 +96,7 @@ const LOCAL_SCOPE = 'local'
 const KANBAN_KEY_ROOT = ['kanban'] as const
 
 const BOARD_SLUG_KEY = 'boardSlug'
+const PINNED_BOARDS_KEY = 'pinnedBoards'
 const INTRO_KEY = 'introDismissed'
 const LANES_KEY = 'lanesByProfile'
 const COLLAPSED_KEY = 'collapsedLanes'
@@ -167,27 +194,30 @@ function onEventsFrame(scope: string, slug: string, data: unknown, selectedSlug 
     eventCursorByBoard.set(cursorKey(scope, slug), frame.cursor)
   }
 
-  const events = frame?.events
+  // Heartbeats only renew worker liveness. The existing polls refresh that
+  // metadata; refetching every board and drawer per worker defeats their cadence.
+  // Advance the socket cursor above even when there is nothing to invalidate.
+  const events = frame?.events?.filter(event => event.kind !== 'heartbeat')
 
-  if (!events?.length) {
-    return
-  }
+  if (events?.length) {
+    void queryClient.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
+    // Any event can change a board's card count — keep the switcher badge honest.
+    void queryClient.invalidateQueries({ queryKey: boardsKey(scope) })
 
-  void queryClient.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
-  // Any event can change a board's card count — keep the switcher badge honest.
-  void queryClient.invalidateQueries({ queryKey: boardsKey(scope) })
+    for (const taskId of new Set(events.map(event => event.task_id).filter(Boolean))) {
+      void queryClient.invalidateQueries({ queryKey: taskKey(scope, slug, taskId!) })
 
-  for (const taskId of new Set(events.map(event => event.task_id).filter(Boolean))) {
-    void queryClient.invalidateQueries({ queryKey: taskKey(scope, slug, taskId!) })
-
-    if (selectedSlug !== slug) {
-      void queryClient.invalidateQueries({ queryKey: taskKey(scope, selectedSlug, taskId!) })
+      if (selectedSlug !== slug) {
+        void queryClient.invalidateQueries({ queryKey: taskKey(scope, selectedSlug, taskId!) })
+      }
     }
   }
 
-  // Completion notification (after invalidation so notify failure
-  // never interferes with cache invalidation).
-  void onKanbanEventsFrame(slug, events).catch(() => undefined)
+  // Completion notification (after invalidation so notify failure never
+  // interferes with cache invalidation). It gets the heartbeats too: the first
+  // frame seeds its baseline, and a baseline fetched only when the first
+  // terminal event lands already includes that event, so it would never notify.
+  void onKanbanEventsFrame(slug, frame?.events).catch(() => undefined)
 }
 
 // A persisted, subscribable atom (the structural slice we need — avoids
@@ -306,13 +336,25 @@ export function bindApi(
   // The local connection keeps the BARE key (the bare-local rule of
   // lib/connection-scoped: byte-identical storage for single-backend users, and
   // the slug picked before per-connection keys existed survives the upgrade).
-  // Remotes are suffixed by registry id.
-  const slugStorageKey = () => {
+  // Remotes are suffixed by registry id. Pins follow the same rule: boards
+  // belong to a gateway, so each connection keeps its own tabs.
+  const scopedKey = (key: string) => {
     const scope = kanbanConnectionScope()
 
-    return scope === LOCAL_SCOPE ? BOARD_SLUG_KEY : `${BOARD_SLUG_KEY}.${scope}`
+    return scope === LOCAL_SCOPE ? key : `${key}.${scope}`
   }
 
+  const slugStorageKey = () => scopedKey(BOARD_SLUG_KEY)
+
+  const restorePins = () => {
+    const stored = storage.get<unknown>(scopedKey(PINNED_BOARDS_KEY), [])
+    const slugs = Array.isArray(stored) ? stored.filter((s): s is string => typeof s === 'string' && !!s) : []
+
+    $pinnedBoards.set([...new Set(slugs)])
+  }
+
+  restorePins()
+  unsubs.push($pinnedBoards.listen(pins => storage.set(scopedKey(PINNED_BOARDS_KEY), pins)))
   $boardSlug.set(storage.get(slugStorageKey(), ''))
   unsubs.push($boardSlug.listen(slug => storage.set(slugStorageKey(), slug)))
   open($boardSlug.get())
@@ -328,6 +370,7 @@ export function bindApi(
         return
       }
 
+      restorePins()
       const previous = $boardSlug.get()
       $boardSlug.set(storage.get(slugStorageKey(), ''))
 
@@ -458,6 +501,82 @@ export const bulkTasks = (ids: string[], patch: Record<string, unknown>) =>
 
 export const addComment = (id: string, body: string) =>
   call(withBoard(`/tasks/${id}/comments`), { method: 'POST', body: { author: 'desktop', body } })
+
+export interface ManagedFeedbackResult {
+  comment: { id: number; body: string }
+  manager_feedback: {
+    status: string
+    reason_code?: string
+    revision?: number
+    run_id?: number | string
+  }
+}
+
+/** Non-secret provenance only; the server remains the authority for admission. */
+export type FeedbackTaskDetail = KanbanTaskDetail & {
+  task: KanbanTaskDetail['task'] & { idempotency_key?: string | null }
+  manager_feedback?: { revision?: number }
+}
+
+export const isManagedFeedbackTask = (task: FeedbackTaskDetail['task']): boolean =>
+  task.tenant === 'madhatter-daily-desk' && task.created_by === 'madhatter-daily-desk'
+
+export const postManagedFeedback = (
+  id: string,
+  body: { body: string; expected_revision?: number; idempotency_key: string }
+) => call<ManagedFeedbackResult>(withBoard(`/tasks/${id}/feedback`), { method: 'POST', body })
+
+/** Read fresh native rows, not an invalidated cache or the POST acknowledgement.
+ * Capture the board URL before awaiting so a board switch cannot verify elsewhere. */
+export async function persistComment(id: string, body: string): Promise<void> {
+  const scope = kanbanConnectionScope()
+  const path = withBoard(`/tasks/${id}`)
+  const postPath = withBoard(`/tasks/${id}/comments`)
+  const before = await call<KanbanTaskDetail>(path)
+
+  if (scope !== kanbanConnectionScope()) {
+    throw new Error('feedback_connection_changed')
+  }
+
+  const known = new Set(before.comments.map(comment => comment.id))
+  await call(postPath, { method: 'POST', body: { author: 'desktop', body } })
+
+  if (scope !== kanbanConnectionScope()) {
+    throw new Error('feedback_connection_changed')
+  }
+
+  const after = await call<KanbanTaskDetail>(path)
+
+  if (!after.comments.some(comment => !known.has(comment.id) && comment.body === body)) {
+    throw new Error('comment_readback_failed')
+  }
+}
+
+export async function persistManagedFeedback(
+  id: string,
+  body: { body: string; expected_revision?: number; idempotency_key: string }
+): Promise<ManagedFeedbackResult> {
+  const scope = kanbanConnectionScope()
+  const path = withBoard(`/tasks/${id}`)
+  const result = await postManagedFeedback(id, body)
+
+  if (scope !== kanbanConnectionScope()) {
+    throw new Error('feedback_connection_changed')
+  }
+
+  const after = await call<KanbanTaskDetail>(path)
+
+  if (
+    !result.comment ||
+    !after.comments.some(
+      comment => comment.id === result.comment.id && comment.body === body.body && result.comment.body === body.body
+    )
+  ) {
+    throw new Error('comment_readback_failed')
+  }
+
+  return result
+}
 
 export const reassignTask = (id: string, profile: string) =>
   nudged(call(withBoard(`/tasks/${id}/reassign`), { method: 'POST', body: { profile, reclaim_first: true } }))
